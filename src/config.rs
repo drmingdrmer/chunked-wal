@@ -48,7 +48,9 @@ pub struct Config {
     /// Maximum time the flush worker waits for more write requests before
     /// starting a sync batch.
     ///
-    /// Defaults to 1 millisecond.
+    /// Zero batches only requests that are ready to receive, without
+    /// waiting for another request. Set `flush_batch_max_items` to 1 to
+    /// disable batching entirely. Defaults to 1 millisecond.
     pub flush_batch_wait: Option<Duration>,
 
     /// Maximum number of write requests to include in one flush batch.

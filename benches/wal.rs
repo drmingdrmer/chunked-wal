@@ -10,12 +10,18 @@
 //! them shows what cross-request group commit is worth: both perform the same
 //! number of durable appends, but `group_commit` collapses them into far
 //! fewer `sync_data` calls.
+//!
+//! Run `cargo bench --bench wal -- flush-policy` to compare flush batching
+//! with one and eight writers. Set `TMPDIR` to choose the storage device.
 
 use std::io;
 use std::sync::Arc;
+use std::sync::Barrier;
+use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::sync_channel;
+use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -232,6 +238,72 @@ fn bench_group_commit() {
     wal.shutdown().expect("shutdown");
 }
 
+/// Closed-loop writers share one WAL, each waiting for its own callback.
+fn bench_flush_policy(
+    name: &str,
+    writers: usize,
+    wait: Option<Duration>,
+    max_items: Option<usize>,
+) {
+    const OPERATIONS: usize = 1024;
+    const PAYLOAD: usize = 128;
+
+    let (_td, mut config) = temp_config();
+    config.flush_batch_wait = wait;
+    config.flush_batch_max_items = max_items;
+    let state = Mutex::new(open(&config));
+    let start = Barrier::new(writers + 1);
+    let (elapsed, mut samples) = thread::scope(|scope| {
+        let handles = (0..writers)
+            .map(|writer| {
+                let state = &state;
+                let start = &start;
+                scope.spawn(move || {
+                    let mut samples = Vec::with_capacity(OPERATIONS / writers);
+                    start.wait();
+                    for id in (writer..OPERATIONS).step_by(writers) {
+                        let started_at = Instant::now();
+                        let rx = {
+                            let (wal, sm) = &mut *state.lock().unwrap();
+                            append(wal, sm, id as u64, PAYLOAD);
+                            send_sync(wal)
+                        };
+                        await_callback(&rx);
+                        samples.push(started_at.elapsed());
+                    }
+                    samples
+                })
+            })
+            .collect::<Vec<_>>();
+        let started_at = Instant::now();
+        start.wait();
+        let samples = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        (started_at.elapsed(), samples)
+    });
+    samples.sort_unstable();
+    let percentile_us = |pct: usize| {
+        let index = (samples.len() * pct).div_ceil(100) - 1;
+        samples[index].as_secs_f64() * 1_000_000.0
+    };
+    let (mut wal, _) = state.into_inner().unwrap();
+    let metrics = wal.flush_metrics();
+    report(
+        name,
+        OPERATIONS,
+        elapsed,
+        &format!(
+            "{writers} writers, p50 {:.1} us, p99 {:.1} us, {:.3} syncs/write",
+            percentile_us(50),
+            percentile_us(99),
+            metrics.sync_batch_count as f64 / OPERATIONS as f64,
+        ),
+    );
+    wal.shutdown().expect("shutdown");
+}
+
 /// Appends across a chunk size small enough to rotate repeatedly.
 fn bench_rollover() {
     const OPERATIONS: usize = 4096;
@@ -358,6 +430,25 @@ fn bench_large_records() {
 
 fn main() {
     println!("chunked-wal benchmarks");
+
+    if std::env::args().any(|arg| arg == "flush-policy") {
+        for writers in [1, 8] {
+            bench_flush_policy("timed", writers, None, None);
+            bench_flush_policy(
+                "unbatched",
+                writers,
+                Some(Duration::ZERO),
+                Some(1),
+            );
+            bench_flush_policy(
+                "ready-only",
+                writers,
+                Some(Duration::ZERO),
+                None,
+            );
+        }
+        return;
+    }
 
     bench_sync_latency();
     bench_group_commit();

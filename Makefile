@@ -11,6 +11,9 @@ build:
 bench:
 	cargo bench
 
+bench-flush-policy:
+	cargo bench --bench wal -- flush-policy
+
 check:
 	RUSTFLAGS="-D warnings" cargo check
 
@@ -32,4 +35,4 @@ coverage:
 clean:
 	cargo clean
 
-.PHONY: all test build bench check lint fmt clippy doc coverage clean
+.PHONY: all test build bench bench-flush-policy check lint fmt clippy doc coverage clean
