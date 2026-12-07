@@ -287,8 +287,19 @@ where W: WalTypes
     }
 
     fn collect_write_batch(&self, batch: &mut WriteBatch<W>) -> Duration {
+        let wait = self.config.flush_batch_wait();
+        if wait.is_zero() {
+            while batch.last_non_flush.is_none()
+                && batch.writes.len() < batch.max_size
+                && let Ok(request) = self.rx.try_recv()
+            {
+                batch.push_seq_request(request);
+            }
+            return Duration::ZERO;
+        }
+
         let loop_started_at = Instant::now();
-        let loop_deadline = loop_started_at + self.config.flush_batch_wait();
+        let loop_deadline = loop_started_at + wait;
 
         while batch.last_non_flush.is_none()
             && batch.writes.len() < batch.max_size
@@ -545,13 +556,13 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_write_batch_stops_at_deadline() {
+    fn test_collect_write_batch_without_wait_stops_at_empty_queue() {
         let (_tx, rx) = sync_channel(1);
         let worker = worker(rx, Duration::ZERO);
         let mut batch = WriteBatch::new(8);
         assert!(batch.push_seq_request(write_request(1)));
 
-        worker.collect_write_batch(&mut batch);
+        assert_eq!(Duration::ZERO, worker.collect_write_batch(&mut batch));
 
         assert_eq!(1, batch.writes.len());
         assert_eq!(1, batch.max_seq);
@@ -559,8 +570,25 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_write_batch_stops_at_non_write_request() {
-        let (tx, rx) = sync_channel(1);
+    fn test_collect_write_batch_without_wait_drains_up_to_limit() {
+        let (tx, rx) = sync_channel(2);
+        tx.send(write_request(2)).unwrap();
+        tx.send(write_request(3)).unwrap();
+        let worker = worker(rx, Duration::ZERO);
+        let mut batch = WriteBatch::new(2);
+        assert!(batch.push_seq_request(write_request(1)));
+
+        let wait = worker.collect_write_batch(&mut batch);
+
+        assert_eq!(2, batch.writes.len());
+        assert_eq!(2, batch.max_seq);
+        assert_eq!(3, worker.rx.try_recv().unwrap().seq);
+        assert_eq!(Duration::ZERO, wait);
+    }
+
+    #[test]
+    fn test_collect_write_batch_without_wait_stops_at_non_write_request() {
+        let (tx, rx) = sync_channel(2);
         tx.send(SeqRequest {
             seq: 2,
             queued_at: Instant::now(),
@@ -570,7 +598,9 @@ mod tests {
         })
         .unwrap();
 
-        let worker = worker(rx, Duration::from_secs(1));
+        tx.send(write_request(3)).unwrap();
+
+        let worker = worker(rx, Duration::ZERO);
         let mut batch = WriteBatch::new(8);
         assert!(batch.push_seq_request(write_request(1)));
 
@@ -585,5 +615,6 @@ mod tests {
             WorkerRequest::RemoveChunks { chunk_paths }
                 if chunk_paths == vec!["obsolete".to_string()]
         ));
+        assert_eq!(3, worker.rx.try_recv().unwrap().seq);
     }
 }
